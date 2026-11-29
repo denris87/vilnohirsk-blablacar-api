@@ -248,6 +248,15 @@ function rideText(r) {
   return lines.join('\n');
 }
 
+// Що було з Telegram від запуску сервера — для сторінки перевірки /api/tg-status (див. нижче)
+const tgStat = { lastOk: null, lastError: null };
+const TG_WORK = { sendMessage: 'опублікував поїздку', deleteMessage: 'прибрав пост', editMessageText: 'змінив пост' };
+function tgNote(method, d, text) {
+  if (d && d.ok) { if (TG_WORK[method]) tgStat.lastOk = { at: Date.now(), method }; return; } // сама перевірка (getMe…) — не робота в чаті
+  // Звичайні відповіді, коли прибираємо старі пости («не знайдено», «не можна видалити»), — не збій зв'язку
+  if (d && d.error_code === 400 && method !== 'sendMessage') return;
+  tgStat.lastError = { at: Date.now(), method, text: String(text || 'немає відповіді').replace(/bot\d+:[\w-]+/g, 'bot***').slice(0, 160) };
+}
 async function tgCall(method, payload) {
   if (!TG_TOKEN) return null;
   const ctrl = new AbortController();
@@ -258,9 +267,11 @@ async function tgCall(method, payload) {
     });
     const d = await r.json().catch(() => ({}));
     if (!d.ok) console.error(`Telegram ${method}: ${d.description || r.status}`);
+    tgNote(method, d, d.description || 'HTTP ' + r.status);
     return d;
   } catch (e) {
     console.error(`Telegram ${method}: ${e.message}`);
+    tgNote(method, null, e.name === 'AbortError' ? 'Telegram не відповів за 10 с' : e.message);
     return null;
   } finally {
     clearTimeout(timer);
@@ -510,6 +521,74 @@ app.post('/api/rides', async (req, res) => {
     })().catch(e => console.error('Публікація поїздки:', e.message));
   } catch (error) {
     serverError(res, 'POST /api/rides', error);
+  }
+});
+
+// === Перевірка зв'язку з Telegram: GET /api/tg-status ===
+// Для адміністратора сайту — відкрити в браузері. Показує: чи відповідає бот, чи бачить він чат і хто він там,
+// чи ввімкнене в чаті автовидалення, коли бот востаннє щось зробив успішно, останню помилку (з моменту запуску
+// сервера) і поїздки, які ще чекають на пост у чаті (їх дошле досилання). Без токена, імен і телефонів.
+// Telegram питаємо не частіше разу на хвилину, тож часті відкриття сторінки нічого не навантажують.
+const SERVER_START = Date.now(), TG_CHECK_EVERY = 60 * 1000;
+const tgCheck = { at: 0, data: null, busy: null };
+const kyivText = (ms) => { const s = new Date(kyivWall(ms)).toISOString(); return `${s.slice(8, 10)}.${s.slice(5, 7)} ${s.slice(11, 16)}`; };
+function autoDeleteText(sec) {
+  if (!sec) return 'вимкнено';
+  const n = sec % 86400 === 0 ? sec / 86400 : Math.round(sec / 3600), unit = sec % 86400 === 0 ? ['день', 'дні', 'днів'] : ['година', 'години', 'годин'];
+  const f = n % 10 === 1 && n % 100 !== 11 ? unit[0] : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? unit[1] : unit[2];
+  return `увімкнено: через ${n} ${f}`;
+}
+async function tgLiveCheck() {
+  if (!TG_TOKEN) return { ok: false, 'статус': '❌ Немає токена бота (змінна Railway TELEGRAM_BOT_TOKEN)' };
+  const why = (d) => (d && d.description) || 'Telegram не відповів';
+  const me = await tgCall('getMe', {});
+  if (!me || !me.ok || !me.result) return { ok: false, 'статус': '❌ Бот не відповідає: ' + why(me) };
+  const bot = '@' + me.result.username;
+  const chat = await tgCall('getChat', { chat_id: TG_CHAT });
+  if (!chat || !chat.ok || !chat.result) return { ok: false, 'статус': `❌ Бот не бачить чат ${TG_CHAT}: ${why(chat)}`, 'бот': bot };
+  const mem = await tgCall('getChatMember', { chat_id: TG_CHAT, user_id: me.result.id });
+  const st = mem && mem.ok && mem.result ? mem.result : null, role = st ? st.status : '';
+  const canPost = ['creator', 'administrator', 'member'].includes(role) || (role === 'restricted' && !!st.can_send_messages);
+  const roles = { creator: 'власник', administrator: 'адміністратор', member: 'учасник', restricted: 'з обмеженнями', left: 'вийшов із чату', kicked: 'вигнаний із чату' };
+  return {
+    ok: canPost,
+    'статус': canPost ? '✅ Зв\'язок із Telegram є, бот може публікувати поїздки' : `❌ Бот не може писати в чат (${roles[role] || role || why(mem)})`,
+    'бот': bot,
+    'чат': (chat.result.title || TG_CHAT) + (chat.result.username ? ` (@${chat.result.username})` : ''),
+    'бот у чаті': roles[role] || role || why(mem),
+    'автовидалення в чаті': autoDeleteText(chat.result.message_auto_delete_time || 0)
+  };
+}
+// Поїздки, що ще попереду, але поста в чаті не мають (їх дошле tgCatchUp)
+async function ridesWithoutPost(now) {
+  const rides = await Ride.find({ date: { $gte: dayShift(kyivToday(now), -1) } }).lean();
+  return rides
+    .filter(r => !r.tgMessageId && !tgPosted.has(String(r._id)) && !isBanned(r) && !rideIsPast(r, now))
+    .filter(r => { const start = rideStartsAt(r); return start !== null && kyivWall(now) < start; })
+    .map(r => {
+      const st = catchup.get(String(r._id));
+      return { 'маршрут': `${r.from} → ${r.to}`, 'коли': `${r.date} ${r.time}`, 'подано': r.createdAt ? kyivText(new Date(r.createdAt).getTime()) : '?', 'спроб': st ? st.tries : 0 };
+    });
+}
+app.get('/api/tg-status', async (req, res) => {
+  try {
+    if (!tgCheck.data || Date.now() - tgCheck.at > TG_CHECK_EVERY) {
+      if (!tgCheck.busy) tgCheck.busy = tgLiveCheck().finally(() => { tgCheck.busy = null; });
+      tgCheck.data = await tgCheck.busy;
+      tgCheck.at = Date.now();
+    }
+    const now = Date.now(), waiting = await ridesWithoutPost(now), o = tgStat.lastOk, e = tgStat.lastError;
+    res.set('Cache-Control', 'no-store');
+    res.json(Object.assign({}, tgCheck.data, {
+      'перевірено': kyivText(tgCheck.at) + ' за Києвом',
+      'остання вдала дія в чаті': o ? `${kyivText(o.at)} · ${TG_WORK[o.method]}` : 'ще не було від запуску сервера',
+      'остання помилка': e ? `${kyivText(e.at)} · ${e.method}: ${e.text}` : 'немає',
+      'сервер працює від': kyivText(SERVER_START),
+      'поїздок чекає на пост у чаті': waiting.length,
+      'чекають': waiting
+    }));
+  } catch (e) {
+    serverError(res, 'GET /api/tg-status', e);
   }
 });
 
