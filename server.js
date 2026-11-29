@@ -268,27 +268,78 @@ async function tgCall(method, payload) {
 }
 
 // Захист чату від флуду: з однієї адреси — не більше 4 постів на годину, усього — не більше 40 на годину
+// (досилання — див. нижче — має свій ліміт, perIp)
 const tgSent = new Map();
-function tgAllowed(ip) {
+function tgAllowed(ip, perIp) {
   const now = Date.now(), hour = 60 * 60 * 1000;
   for (const [k, list] of tgSent) { const fresh = list.filter(t => now - t < hour); if (fresh.length) tgSent.set(k, fresh); else tgSent.delete(k); }
   const mine = tgSent.get(ip) || [], all = [...tgSent.values()].reduce((n, l) => n + l.length, 0);
-  if (mine.length >= 4 || all >= 40) return false;
+  if (mine.length >= (perIp || 4) || all >= 40) return false;
   tgSent.set(ip, mine.concat(now));
   return true;
 }
 
-async function tgPostRide(ride, ip) {
-  if (!TG_TOKEN) return;
-  if (!tgAllowed(ip || '?')) { console.warn('Telegram: забагато постів, поїздку в чат не надсилаємо'); return; }
+// true — пост у чаті є. Не вийшло (збій Telegram, ліміт) — поїздку пізніше дошле tgCatchUp (див. «Досилання» нижче).
+async function tgPostRide(ride, ip, perIp) {
+  if (!TG_TOKEN) return false;
+  if (!tgAllowed(ip || '?', perIp)) { console.warn('Telegram: забагато постів, поїздку в чат поки не надсилаємо'); return false; }
   const d = await tgCall('sendMessage', { chat_id: TG_CHAT, text: rideText(ride), parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
   if (d && d.ok && d.result && d.result.message_id) {
+    tgPosted.add(String(ride._id)); // навіть якщо номер поста не запишеться в базу — вдруге не надішлемо
     await Ride.updateOne({ _id: ride._id }, { $set: { tgMessageId: d.result.message_id } }).catch(e => console.error('tgMessageId:', e.message));
+    return true;
   }
+  console.warn(`Telegram: поїздку ${ride._id} (${ride.from} → ${ride.to}, ${ride.date}) не опубліковано — дошлемо пізніше`);
+  return false;
 }
 async function tgDeleteRide(ride) {
   if (!ride || !ride.tgMessageId) return;
   await tgCall('deleteMessage', { chat_id: TG_CHAT, message_id: ride.tgMessageId }); // якщо чат уже прибрав пост — Telegram просто відповість помилкою
+}
+
+// === Досилання: поїздки, що не потрапили в чат одразу ===
+// Пост надсилається одразу після подачі, але одна спроба могла не вдатися (збій Telegram чи зв'язку, перезапуск сервера).
+// Тож щохвилини (разом із прибиранням минулих поїздок) сервер шукає поїздки, які ще попереду, але поста в чаті не мають,
+// і публікує їх. Не чіпаємо: свіжі (молодші за 3 хвилини — їх щойно публікує сама подача), ті, що вже почалися,
+// заблокованих авторів і поїздки, пост яких колись був: пост, видалений у чаті вручну, назад не повертаємо.
+// За раз — не більше 3 постів; невдалу спробу повторюємо щораз рідше: за 1, 5, 15, 30, далі щогодини.
+const CATCHUP_MIN_AGE = 3 * 60 * 1000, CATCHUP_PER_RUN = 3, CATCHUP_PER_HOUR = 20;
+const CATCHUP_BACKOFF = [1, 5, 15, 30, 60].map(m => m * 60 * 1000);
+const tgPosted = new Set();   // поїздки, опубліковані цим запуском сервера
+const catchup = new Map();    // id поїздки → { tries, next } — після невдалих спроб
+// Київський «настінний» момент початку поїздки (перший час); null — дату не розібрати
+function rideStartsAt(r) {
+  const dm = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(r.date || ''));
+  if (!dm) return null;
+  const mins = rideMinutes(r.time);
+  return Date.UTC(+dm[1], +dm[2] - 1, +dm[3]) + (mins ? mins.from : 0) * 60000;
+}
+async function tgCatchUp(now) {
+  if (!TG_TOKEN) return 0;
+  if (!bans.at) { refreshBans(); return 0; } // ще не знаємо, кого заблоковано — зачекаємо до наступної хвилини
+  // Від учора — як і список на сайті (поїздки, що вже почались, нижче однаково пропускаємо)
+  const rides = await Ride.find({ date: { $gte: dayShift(kyivToday(now), -1) } }).lean();
+  let sent = 0;
+  for (const r of rides) {
+    if (sent >= CATCHUP_PER_RUN) break;
+    const id = String(r._id);
+    if (r.tgMessageId || tgPosted.has(id) || isBanned(r) || rideIsPast(r, now)) continue;
+    const made = r.createdAt ? new Date(r.createdAt).getTime() : 0;
+    if (!made || now - made < CATCHUP_MIN_AGE) continue;
+    const start = rideStartsAt(r);
+    if (start === null || kyivWall(now) >= start) continue; // поїздка вже почалась — у чат пізно
+    const st = catchup.get(id) || { tries: 0, next: 0 };
+    if (now < st.next) continue;
+    const ok = await tgPostRide(r, 'досилання', CATCHUP_PER_HOUR);
+    await pause(300); // не поспішаємо: Telegram обмежує частоту запитів
+    if (ok) { catchup.delete(id); sent++; console.log(`Telegram: дослали в чат поїздку ${id} (${r.from} → ${r.to}, ${r.date} ${r.time})`); }
+    else { st.tries++; st.next = now + CATCHUP_BACKOFF[Math.min(st.tries, CATCHUP_BACKOFF.length) - 1]; catchup.set(id, st); }
+  }
+  // Минулі й видалені поїздки з пам'яті — геть
+  const alive = new Set(rides.map(r => String(r._id)));
+  for (const id of catchup.keys()) if (!alive.has(id)) catchup.delete(id);
+  for (const id of tgPosted) if (!alive.has(id)) tgPosted.delete(id);
+  return sent;
 }
 
 // === Минулі поїздки: геть із сайту й із Telegram-чату ===
@@ -344,6 +395,10 @@ function sweepPastRides() {
         removed++;
       }
       if (removed || later) console.log(`Минулі поїздки (${new Date(kyivWall(now)).toISOString().slice(0, 16).replace('T', ' ')} за Києвом): прибрано ${removed}, постів у чаті ${posts}` + (later ? ', решту — пізніше' : ''));
+      // Поїздки без поста в чаті — дослати (див. «Досилання» вище). Telegram просить зачекати — не цього разу
+      if (!later) {
+        try { await tgCatchUp(now); } catch (e) { console.error('Досилання в чат:', e.message); }
+      }
     } catch (e) {
       console.error('Минулі поїздки:', e.message);
       later = true;
@@ -400,6 +455,7 @@ function refreshBans() {
       for (const r of rides.filter(x => x.tgMessageId && isBanned(x))) {
         await tgDeleteRide(r);
         await Ride.updateOne({ _id: r._id }, { $unset: { tgMessageId: 1 } });
+        tgPosted.delete(String(r._id)); // розблокують — досилання знову опублікує поїздку (якщо вона ще попереду)
       }
     } catch (e) {
       console.error('Блокування: не вдалося оновити список —', e.message);
