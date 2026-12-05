@@ -656,6 +656,9 @@ app.post('/tg/support', async (req, res) => {
   }
 });
 
+// Повітряна тривога для сайту (дані ukrainealarm.com, ключ — змінна ALARM_API_KEY): GET /api/alarm, GET /api/alarm-status
+require('./alarm').setupAlarm(app);
+
 // Невідома адреса й зіпсований запит (наприклад, неправильний JSON) — коротка відповідь без подробиць
 app.use((req, res) => res.status(404).json({ error: 'Не знайдено' }));
 app.use((err, req, res, next) => {
