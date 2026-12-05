@@ -14,7 +14,7 @@
 //    ALARM_OBLAST_ID, ALARM_RAION_ID, ALARM_HROMADA_ID.
 // Без ключа модуль нічого не запитує, а /api/alarm відповідає { ok: false, configured: false }.
 
-const CITY_NAMES = { oblast: /^дніпропетровська/, raion: /^кам'янський район/, hromada: /^вільногірська/ };
+const CITY_NAMES = { oblast: /^дніпропетровська/, raion: /^кам'янський район/, hromada: /вільногірськ/ };
 // Поруч — громади області за назвою (якщо в списку регіонів такої не знайдеться, рядок просто не покажемо)
 const NEAR = [
   { key: 'kamianske', label: "Кам'янське", re: /^кам'янська (міська )?(територіальна )?громада/ },
@@ -79,7 +79,7 @@ function setupAlarm(app, opts = {}) {
     now: opts.now || Date.now
   };
   const st = {
-    flat: new Map(), ids: null, regionsAt: 0, regionsRetryAt: 0,
+    flat: new Map(), ids: null, regionsAt: 0, regionsRetryAt: 0, regionsDiag: null,
     lastIndex: null, statusAt: 0, alerts: null, alertsAt: 0,
     history: null, historyAt: 0, historyDue: 0, cityActive: null, cityKey: null, calmAt: 0,
     pausedUntil: 0, lastError: null, requests: [], started: cfg.now()
@@ -118,16 +118,46 @@ function setupAlarm(app, opts = {}) {
   const isUnder = (id, anc) => ancestors(id).includes(String(anc));
   const nameOf = (id, fallback) => (st.flat.get(String(id)) || {}).name || fallback || String(id);
 
-  function resolveIds() {
+  // Область, район і громада за назвами. Громаду шукаємо по всій області за «вільногірськ» будь-де в назві
+  // («Вільногірська … громада», «м. Вільногірськ …»), а район — той, у якому вона в списку ukrainealarm
+  function findCity() {
     const all = [...st.flat.values()];
     const find = (pred) => all.find(pred) || {};
     const oblast = cfg.ids.oblast || find(r => r.type === 'State' && CITY_NAMES.oblast.test(norm(r.name))).id;
-    const raion = cfg.ids.raion || (oblast && find(r => r.parentId === oblast && CITY_NAMES.raion.test(norm(r.name))).id);
-    const hromada = cfg.ids.hromada || (raion && find(r => r.parentId === raion && CITY_NAMES.hromada.test(norm(r.name))).id);
-    if (!oblast || !raion || !hromada) {
-      const miss = !oblast ? 'Дніпропетровську область' : !raion ? "Кам'янський район" : 'Вільногірську громаду';
-      throw new Error(`у списку регіонів не знайшли ${miss} — задайте ID вручну (ALARM_OBLAST_ID / ALARM_RAION_ID / ALARM_HROMADA_ID)`);
+    const named = oblast ? find(r => r.parentId === oblast && CITY_NAMES.raion.test(norm(r.name))).id : undefined;
+    let hromada = cfg.ids.hromada;
+    if (!hromada && oblast) {
+      const hits = all.filter(r => CITY_NAMES.hromada.test(norm(r.name)) && r.type !== 'State' && r.type !== 'District' && isUnder(r.id, oblast));
+      const h = hits.find(r => r.type === 'Community') || hits[0];
+      if (h) hromada = h.id;
     }
+    const parent = hromada && st.flat.get(String(hromada)) ? st.flat.get(st.flat.get(String(hromada)).parentId) : null;
+    const raion = cfg.ids.raion || (parent && parent.parentId === oblast ? parent.id : named);
+    return { all, find, oblast, raion, named, hromada };
+  }
+  // Що є в списку — для сторінки перевірки, коли громаду не знайшли
+  function regionsDiag(c) {
+    const kids = (id) => c.all.filter(r => r.parentId === String(id));
+    const label = (r) => `${r.name || '(без назви)'} · ${r.type || '?'} · id ${r.id}`;
+    return {
+      'усього регіонів у списку': st.flat.size,
+      'область': c.oblast ? label(st.flat.get(String(c.oblast)) || { id: c.oblast }) : 'не знайдено',
+      'райони області': c.oblast ? kids(c.oblast).map(label).slice(0, 30) : [],
+      "Кам'янський район": c.named ? label(st.flat.get(String(c.named))) : 'не знайдено',
+      'громади району': c.named ? kids(c.named).map(label).slice(0, 40) : [],
+      'схожі назви': c.all.filter(r => /вільног|вольног/.test(norm(r.name))).map(label).slice(0, 10)
+    };
+  }
+
+  function resolveIds() {
+    const c = findCity();
+    const { find, oblast, raion, hromada } = c;
+    if (!oblast || !raion || !hromada) {
+      st.regionsDiag = regionsDiag(c);
+      const miss = !oblast ? 'Дніпропетровську область' : !hromada ? 'Вільногірську громаду' : "Кам'янський район";
+      throw new Error(`у списку регіонів не знайшли ${miss} — подробиці в «діагностика регіонів»; або задайте ID вручну (ALARM_OBLAST_ID / ALARM_RAION_ID / ALARM_HROMADA_ID)`);
+    }
+    st.regionsDiag = null;
     const near = [{ key: 'raion', label: "Кам'янський район", id: raion }];
     NEAR.forEach(n => {
       const r = find(x => x.id !== hromada && n.re.test(norm(x.name)) && isUnder(x.id, oblast));
@@ -140,6 +170,22 @@ function setupAlarm(app, opts = {}) {
     return { oblast: String(oblast), raion: String(raion), hromada: String(hromada), near, oblasts };
   }
 
+  // У списку регіонів діти бувають лише ID, без назв. Тоді назви беремо з /api/v3/alerts/{id} — лише районів
+  // нашої області й громад Кам'янського району (кілька десятків запитів раз на добу)
+  async function nameUnnamed(ids) {
+    for (const id of ids.slice(0, 60)) {
+      const r = st.flat.get(String(id));
+      if (!r || r.name) continue;
+      try {
+        const d = await api(`/api/v3/alerts/${encodeURIComponent(r.id)}`);
+        const x = Array.isArray(d) ? d.find(v => v && String(v.regionId) === r.id) || d[0] : d;
+        if (x && x.regionName) { r.name = String(x.regionName); if (!r.type && x.regionType) r.type = String(x.regionType); }
+      } catch (e) {
+        if (e && e.pause) throw e; // ключ не прийняли чи забагато запитів — далі не смикаємо
+      }
+    }
+  }
+
   async function loadRegions() {
     st.regionsRetryAt = cfg.now() + cfg.regionsRetryMs;
     const data = await api('/api/v3/regions');
@@ -147,7 +193,15 @@ function setupAlarm(app, opts = {}) {
     if (!flat.size && !(cfg.ids.oblast && cfg.ids.raion && cfg.ids.hromada)) throw new Error('порожній список регіонів');
     const prev = st.flat;
     st.flat = flat; // resolveIds шукає в st.flat; не вдалося — лишаємо попередній список і ID
-    try { st.ids = resolveIds(); } catch (e) { st.flat = prev; throw e; }
+    try {
+      let c = findCity();
+      if (c.oblast && !c.hromada) {
+        const kids = (id) => [...st.flat.values()].filter(r => r.parentId === String(id)).map(r => r.id);
+        if (!c.named) { await nameUnnamed(kids(c.oblast)); c = findCity(); }
+        if (c.named && !c.hromada) await nameUnnamed(kids(c.named));
+      }
+      st.ids = resolveIds();
+    } catch (e) { st.flat = prev; throw e; }
     // ID, задані вручну, можуть бути без зв'язків у списку — громада однаково «під» районом, район — «під» областю
     const link = (id, parentId) => { const r = st.flat.get(id); if (!r) st.flat.set(id, { id, name: '', type: '', parentId }); else if (!r.parentId) r.parentId = parentId; };
     link(st.ids.raion, st.ids.oblast);
@@ -318,6 +372,7 @@ function setupAlarm(app, opts = {}) {
         'поруч': st.ids.near.map(n => `${n.label}: ${nameOf(n.id)} (id ${n.id})`),
         'області': st.ids.oblasts.map(o => `${nameOf(o.id)} (id ${o.id})`)
       } : 'ще не визначено',
+      ...(st.regionsDiag && !st.ids ? { 'діагностика регіонів': st.regionsDiag } : {}),
       'зараз у місті': !snap.ok ? 'немає даних' : snap.city.active ? `тривога з ${kyivText(toMs(snap.city.since))} (${snap.city.where.map(w => w.name).join(', ')})` : 'тривоги немає',
       'остання перевірка змін': kyivText(st.statusAt),
       'список тривог оновлено': kyivText(st.alertsAt),
