@@ -17,11 +17,24 @@
 const CITY_NAMES = { oblast: /^дніпропетровська/, raion: /^кам'янський район/, hromada: /вільногірськ/ };
 // Поруч — громади області за назвою (якщо в списку регіонів такої не знайдеться, рядок просто не покажемо)
 const NEAR = [
-  { key: 'kamianske', label: "Кам'янське", re: /^кам'янська (міська )?(територіальна )?громада/ },
-  { key: 'verkhnodniprovsk', label: 'Верхньодніпровськ', re: /^верхньодніпровська/ },
-  { key: 'piatykhatky', label: "П'ятихатки", re: /^п'ятихатська/ },
-  { key: 'zhovti-vody', label: 'Жовті Води', re: /^жовтоводська/ },
-  { key: 'dnipro', label: 'Дніпро', re: /^(м\. ?дніпро\b|дніпровська (міська )?(територіальна )?громада)/ }
+  // У ukrainealarm міські громади звуться «м. Кам’янське та Кам’янська територіальна громада» — підходить і так, і так
+  { key: 'kamianske', label: "Кам'янське", re: /^(м\. ?кам'янське(\s|$)|кам'янська (міська )?(територіальна )?громада)/ },
+  { key: 'verkhnodniprovsk', label: 'Верхньодніпровськ', re: /^(м\. ?)?верхньодніпровськ/ },
+  { key: 'piatykhatky', label: "П'ятихатки", re: /^(м\. ?)?п'ятихат/ },
+  { key: 'zhovti-vody', label: 'Жовті Води', re: /^(м\. ?жовті води(\s|$)|жовтоводська)/ },
+  { key: 'dnipro', label: 'Дніпро', re: /^(м\. ?дніпро(\s|$)|дніпровська (міська )?(територіальна )?громада)/ }
+];
+// Вбудовані ID регіонів ukrainealarm (перевірено 05.12.2026 на живому API): з ними тривоги працюють одразу після
+// запуску, навіть поки повний список регіонів ще не завантажився (його API дозволяє брати нечасто)
+const FALLBACK_REGIONS = [
+  ['9', 'Дніпропетровська область', 'State', null],
+  ['42', "Кам'янський район", 'District', '9'],
+  ['297', 'м. Вільногірськ та Вільногірська територіальна громада', 'Community', '42'],
+  ['295', 'Верхньодніпровська територіальна громада', 'Community', '42'],
+  ['303', "П'ятихатська територіальна громада", 'Community', '42'],
+  ['15', 'Кіровоградська область', 'State', null], ['19', 'Полтавська область', 'State', null], ['22', 'Харківська область', 'State', null],
+  ['28', 'Донецька область', 'State', null], ['12', 'Запорізька область', 'State', null], ['23', 'Херсонська область', 'State', null],
+  ['17', 'Миколаївська область', 'State', null]
 ];
 // Своя область і всі сусідні
 const OBLASTS = ['Дніпропетровська', 'Кіровоградська', 'Полтавська', 'Харківська', 'Донецька', 'Запорізька', 'Херсонська', 'Миколаївська'];
@@ -65,24 +78,31 @@ function setupAlarm(app, opts = {}) {
   const cfg = {
     base: String(opts.base || env.ALARM_API_BASE || 'https://api.ukrainealarm.com').replace(/\/+$/, ''),
     key: String(opts.key != null ? opts.key : env.ALARM_API_KEY || '').trim(),
-    pollMs: opts.pollMs || 15000,               // перевірка номера останньої зміни
+    // Перевірка номера останньої зміни; змінна ALARM_POLL_SEC — щоб змінити без нового коду
+    pollMs: opts.pollMs || (+env.ALARM_POLL_SEC > 0 ? +env.ALARM_POLL_SEC * 1000 : 20000),
+    // Між будь-якими двома запитами до ukrainealarm — щонайменше стільки (два запити підряд API відхиляє: HTTP 429)
+    gapMs: opts.gapMs != null ? opts.gapMs : 3000,
+    gapBumpMs: opts.gapBumpMs || 5000, // після першої 429 — щонайменше стільки між запитами (далі вдвічі, до хвилини)
     fullMs: opts.fullMs || 2 * 60 * 1000,       // повний список тривог — не рідше
-    historyMs: opts.historyMs || 5 * 60 * 1000, // історія трьох рівнів
+    historyMs: opts.historyMs || 10 * 60 * 1000, // історія трьох рівнів
     historyAfterMs: opts.historyAfterMs || 10000,
     regionsMs: opts.regionsMs || 24 * 3600 * 1000,
-    regionsRetryMs: opts.regionsRetryMs || 5 * 60 * 1000,
+    regionsRetryMs: opts.regionsRetryMs || 10 * 60 * 1000,
     authPauseMs: opts.authPauseMs || 10 * 60 * 1000, // ключ не прийняли — не смикаємо API щокроку
-    ratePauseMs: opts.ratePauseMs || 60 * 1000,
+    ratePauseMs: opts.ratePauseMs || 60 * 1000, // «забагато запитів» — пауза, і далі опитуємо рідше (до ×8)
+    slowDecayMs: opts.slowDecayMs || 15 * 60 * 1000, // 15 хв без 429 — інтервал удвічі коротший, аж до звичайного
     timeoutMs: opts.timeoutMs || 10000,
     staleMs: opts.staleMs || 3 * 60 * 1000,
     ids: { oblast: String(env.ALARM_OBLAST_ID || '').trim(), raion: String(env.ALARM_RAION_ID || '').trim(), hromada: String(env.ALARM_HROMADA_ID || '').trim() },
+    fallback: opts.fallback !== false,
     now: opts.now || Date.now
   };
   const st = {
     flat: new Map(), ids: null, regionsAt: 0, regionsRetryAt: 0, regionsDiag: null,
     lastIndex: null, statusAt: 0, alerts: null, alertsAt: 0,
     history: null, historyAt: 0, historyDue: 0, cityActive: null, cityKey: null, calmAt: 0,
-    pausedUntil: 0, lastError: null, requests: [], started: cfg.now()
+    histParts: {}, histQueue: [],
+    pausedUntil: 0, lastError: null, requests: [], started: cfg.now(), slow: 1, gap: cfg.gapMs, rateAt: 0, lastReqAt: 0
   };
   let timer = null, stopped = false;
 
@@ -95,6 +115,9 @@ function setupAlarm(app, opts = {}) {
   }
 
   async function api(path) {
+    const wait = st.gap - (Date.now() - st.lastReqAt);
+    if (wait > 0) await new Promise(r => setTimeout(r, wait));
+    st.lastReqAt = Date.now();
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), cfg.timeoutMs);
     st.requests.push(cfg.now());
@@ -102,7 +125,13 @@ function setupAlarm(app, opts = {}) {
     try {
       const r = await fetch(cfg.base + path, { headers: { Authorization: cfg.key, Accept: 'application/json' }, signal: ctrl.signal });
       if (r.status === 401 || r.status === 403) throw Object.assign(new Error(`ключ не прийнято (HTTP ${r.status})`), { pause: cfg.authPauseMs });
-      if (r.status === 429) throw Object.assign(new Error('забагато запитів (HTTP 429)'), { pause: cfg.ratePauseMs });
+      if (r.status === 429) {
+        // Рідше опитуємо й довше чекаємо між запитами; пауза — щонайменше хвилина
+        st.slow = Math.min(st.slow * 2, 8);
+        st.gap = Math.min(Math.max(st.gap * 2, cfg.gapBumpMs), 60000);
+        st.rateAt = cfg.now();
+        throw Object.assign(new Error('забагато запитів (HTTP 429)'), { pause: Math.max(cfg.ratePauseMs, st.gap) });
+      }
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       return await r.json();
     } catch (e) {
@@ -209,6 +238,13 @@ function setupAlarm(app, opts = {}) {
     st.regionsAt = cfg.now();
   }
 
+  // Список регіонів не завантажився — працюємо з вбудованими ID, а список перепитуємо згодом
+  function useFallback() {
+    const prev = st.flat;
+    st.flat = new Map(FALLBACK_REGIONS.map(([id, name, type, parentId]) => [id, { id, name, type, parentId }]));
+    try { st.ids = resolveIds(); st.idsFallback = true; } catch (e) { st.flat = prev; }
+  }
+
   // --- Активні тривоги ---
   // Де оголошено: ID регіону → Map(тип → коли почалась)
   function declared(list) {
@@ -239,22 +275,20 @@ function setupAlarm(app, opts = {}) {
   }
 
   // --- Історія: тривоги області, району й громади, зведені в спільні проміжки ---
-  async function loadHistory() {
-    const levels = [['oblast', st.ids.oblast], ['raion', st.ids.raion], ['hromada', st.ids.hromada]];
+  // Історію беремо по одному рівню за крок опитування (область → район → громада), а не трьома запитами підряд
+  async function loadHistoryLevel(level) {
+    const d = await api(`/api/v3/alerts/regionHistory?regionId=${encodeURIComponent(st.ids[level])}`);
     const out = [];
-    for (const [level, id] of levels) {
-      const d = await api(`/api/v3/alerts/regionHistory?regionId=${encodeURIComponent(id)}`);
-      for (const reg of Array.isArray(d) ? d : [d]) {
-        for (const a of Array.isArray(reg && reg.alarms) ? reg.alarms : []) {
-          const s = toMs(a.startDate);
-          const e = a.isContinue ? null : toMs(a.endDate);
-          if (!s || (!a.isContinue && (!e || e < s))) continue;
-          out.push({ s, e, type: String(a.alertType || 'UNKNOWN').toUpperCase(), level });
-        }
+    for (const reg of Array.isArray(d) ? d : [d]) {
+      for (const a of Array.isArray(reg && reg.alarms) ? reg.alarms : []) {
+        const s = toMs(a.startDate);
+        const e = a.isContinue ? null : toMs(a.endDate);
+        if (!s || (!a.isContinue && (!e || e < s))) continue;
+        out.push({ s, e, type: String(a.alertType || 'UNKNOWN').toUpperCase(), level });
       }
     }
-    st.history = out;
-    st.historyAt = cfg.now();
+    st.histParts[level] = out;
+    st.history = [].concat(st.histParts.oblast || [], st.histParts.raion || [], st.histParts.hromada || []);
   }
   function mergePeriods(list, now) {
     const arr = list.map(p => ({ s: p.s, e: p.e == null ? now : Math.min(p.e, now), open: p.e == null, types: new Set([p.type]), levels: new Set([p.level]) }))
@@ -276,12 +310,27 @@ function setupAlarm(app, opts = {}) {
     const now = cfg.now();
     if (now < st.pausedUntil) return;
     try {
-      if (now >= st.regionsRetryAt && (!st.ids || now - st.regionsAt > cfg.regionsMs)) {
-        try { await loadRegions(); } catch (e) { fail('регіони', e); if (!st.ids) return; }
+      if (now >= st.regionsRetryAt && (!st.ids || st.idsFallback || now - st.regionsAt > cfg.regionsMs)) {
+        try {
+          await loadRegions();
+          st.idsFallback = false;
+        } catch (e) {
+          fail('регіони', e);
+          // «Забагато запитів» — повторимо за 2 хв, а не за 10
+          if (e && e.pause && e.pause < cfg.authPauseMs) st.regionsRetryAt = cfg.now() + Math.max(e.pause, 2 * 60 * 1000);
+          if (!st.ids && cfg.fallback) useFallback();
+          if (!st.ids || (e && e.pause)) return;
+        }
       }
       if (!st.ids) return;
       const s = await api('/api/v3/alerts/status');
       st.statusAt = cfg.now();
+      // Давно без «забагато запитів» — повертаємося до звичайного інтервалу (удвічі за раз)
+      if ((st.slow > 1 || st.gap > cfg.gapMs) && cfg.now() - st.rateAt > cfg.slowDecayMs) {
+        st.slow = Math.max(1, st.slow / 2);
+        st.gap = st.gap / 2 < cfg.gapBumpMs ? cfg.gapMs : Math.round(st.gap / 2);
+        st.rateAt = cfg.now();
+      }
       const idx = s && s.lastActionIndex != null ? s.lastActionIndex : null;
       if (st.alerts == null || idx === null || idx !== st.lastIndex || cfg.now() - st.alertsAt > cfg.fullMs) {
         const list = await api('/api/v3/alerts');
@@ -298,9 +347,14 @@ function setupAlarm(app, opts = {}) {
         st.cityKey = key;
         st.cityActive = c.status === 'alarm';
       }
-      if (st.history == null || cfg.now() - st.historyAt > cfg.historyMs || (st.historyDue && cfg.now() >= st.historyDue)) {
+      if (!st.histQueue.length && (st.history == null || cfg.now() - st.historyAt > cfg.historyMs || (st.historyDue && cfg.now() >= st.historyDue))) {
         st.historyDue = 0;
-        try { await loadHistory(); } catch (e) { fail('історія', e); st.historyAt = cfg.now(); }
+        st.historyAt = cfg.now();
+        st.histQueue = ['oblast', 'raion', 'hromada'];
+      }
+      if (st.histQueue.length) {
+        try { await loadHistoryLevel(st.histQueue[0]); st.histQueue.shift(); }
+        catch (e) { fail('історія', e); if (!e.pause) st.histQueue.shift(); }
       }
     } catch (e) {
       fail('тривоги', e);
@@ -308,7 +362,7 @@ function setupAlarm(app, opts = {}) {
   }
   function loop() {
     if (stopped) return;
-    timer = setTimeout(async () => { await tick(); loop(); }, cfg.pollMs);
+    timer = setTimeout(async () => { await tick(); loop(); }, cfg.pollMs * st.slow);
   }
 
   // --- Відповідь для сайту ---
@@ -365,19 +419,20 @@ function setupAlarm(app, opts = {}) {
     const snap = snapshot();
     return {
       'ключ ukrainealarm': cfg.key ? 'є' : 'немає — додайте змінну ALARM_API_KEY у Railway',
-      'регіони': st.ids ? {
+      'регіони': st.ids ? Object.assign(st.idsFallback ? { 'джерело': 'вбудовані ID — повний список регіонів ще не завантажено' } : {}, {
         'область': `${nameOf(st.ids.oblast)} (id ${st.ids.oblast})`,
         'район': `${nameOf(st.ids.raion)} (id ${st.ids.raion})`,
         'громада': `${nameOf(st.ids.hromada)} (id ${st.ids.hromada})`,
         'поруч': st.ids.near.map(n => `${n.label}: ${nameOf(n.id)} (id ${n.id})`),
         'області': st.ids.oblasts.map(o => `${nameOf(o.id)} (id ${o.id})`)
-      } : 'ще не визначено',
+      }) : 'ще не визначено',
       ...(st.regionsDiag && !st.ids ? { 'діагностика регіонів': st.regionsDiag } : {}),
       'зараз у місті': !snap.ok ? 'немає даних' : snap.city.active ? `тривога з ${kyivText(toMs(snap.city.since))} (${snap.city.where.map(w => w.name).join(', ')})` : 'тривоги немає',
       'остання перевірка змін': kyivText(st.statusAt),
       'список тривог оновлено': kyivText(st.alertsAt),
       'історію оновлено': kyivText(st.historyAt),
       'номер останньої зміни': st.lastIndex,
+      'інтервал опитування': `${Math.round(cfg.pollMs * st.slow / 1000)} с, між запитами ${Math.round(st.gap / 1000)} с${st.slow > 1 || st.gap > cfg.gapMs ? ' (сповільнено після «забагато запитів»)' : ''}`,
       'запитів до ukrainealarm за годину': st.requests.filter(t => t > hourAgo).length,
       'остання помилка': st.lastError ? `${kyivText(st.lastError.at)} · ${st.lastError.what}: ${st.lastError.text}` : 'немає',
       'пауза після помилки до': st.pausedUntil > now ? kyivText(st.pausedUntil) : 'немає',
