@@ -94,7 +94,7 @@ function setupAlarm(app, opts = {}) {
     fallback: opts.fallback !== false,
     // Push про початок і відбій: на зміні стану міста «смикаємо» Apps Script (файл Alarm.gs), він сам перевіряє й шле
     appScriptUrl: String(opts.appScriptUrl || env.APP_SCRIPT_URL || '').trim(),
-    pingTimeoutMs: opts.pingTimeoutMs || 20000,
+    pingTimeoutMs: opts.pingTimeoutMs || 30000,
     pingRetryMs: opts.pingRetryMs || 10 * 60 * 1000,
     now: opts.now || Date.now
   };
