@@ -92,6 +92,10 @@ function setupAlarm(app, opts = {}) {
     staleMs: opts.staleMs || 6 * 60 * 1000,
     ids: { oblast: String(env.ALARM_OBLAST_ID || '').trim(), raion: String(env.ALARM_RAION_ID || '').trim(), hromada: String(env.ALARM_HROMADA_ID || '').trim() },
     fallback: opts.fallback !== false,
+    // Push про початок і відбій: на зміні стану міста «смикаємо» Apps Script (файл Alarm.gs), він сам перевіряє й шле
+    appScriptUrl: String(opts.appScriptUrl || env.APP_SCRIPT_URL || '').trim(),
+    pingTimeoutMs: opts.pingTimeoutMs || 30000,
+    pingRetryMs: opts.pingRetryMs || 10 * 60 * 1000,
     now: opts.now || Date.now
   };
   const st = {
@@ -100,6 +104,7 @@ function setupAlarm(app, opts = {}) {
     // Запасний режим: повний список тривог API раз у раз відхиляє (429) — питаємо тривоги громади за її ID,
     // а сусідів (район, громади поруч, області) — по одному за вільний крок
     mode: 'all', allFails: 0, modeUntil: 0, perRegion: new Map(), rot: 0,
+    ping: { due: false, dueAt: 0, gaveUp: false, busy: false, p: null, text: 'ще не було' },
     history: null, historyAt: 0, historyDue: 0, cityActive: null, cityKey: null, calmAt: 0,
     histParts: {}, histQueue: [],
     pausedUntil: 0, lastError: null, requests: [], started: cfg.now(), slow: 1, rateAt: 0
@@ -325,12 +330,37 @@ function setupAlarm(app, opts = {}) {
       st.historyDue = cfg.now() + cfg.historyAfterMs;
       if (!active) st.calmAt = cfg.now();
     }
+    if (st.cityActive !== null && active !== st.cityActive) Object.assign(st.ping, { due: true, dueAt: cfg.now(), gaveUp: false }); // тривога почалась чи скінчилась — push
     // Власний запис: початок — щойно побачили тривогу, відбій — щойно її не стало
     if (active && !st.ownOpen) { st.ownOpen = { s: c.since || cfg.now(), e: null, type: c.types[0] || 'UNKNOWN', level: levelOfId(c.where[0].id) }; st.own.push(st.ownOpen); }
     if (!active && st.ownOpen) { st.ownOpen.e = cfg.now(); st.ownOpen = null; }
     if (st.own.length > 50) st.own.splice(0, st.own.length - 50);
     st.cityKey = key;
     st.cityActive = active;
+  }
+
+  // --- Push: «смикнути» Apps Script — він сам прочитає /api/alarm і, якщо стан справді змінився, розішле push ---
+  // Іде у фоні: крок опитування на відповідь не чекає. Не вдалося — повтор щокроку, але не довше 10 хв:
+  // далі Apps Script однаково помітить зміну сам (тригер раз на 5 хв).
+  async function pingAppsScript() {
+    if (!st.ping.due || st.ping.busy || !cfg.appScriptUrl) return;
+    if (cfg.now() - st.ping.dueAt > cfg.pingRetryMs) { st.ping.due = false; st.ping.gaveUp = true; return; }
+    st.ping.busy = true;
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), cfg.pingTimeoutMs);
+    try {
+      const r = await fetch(cfg.appScriptUrl, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ formType: 'alarm_check' }), signal: ctrl.signal });
+      const d = await r.json().catch(() => null);
+      if (!d || d.status !== 'ok') throw new Error(d && (d.message || d.status) || 'HTTP ' + r.status);
+      st.ping.due = false;
+      st.ping.text = `${kyivText(cfg.now())} · ok${d.title ? ' · ' + d.title : d.skipped ? ' · ' + d.skipped : d.first ? ' · перша перевірка, стан запам’ятовано' : ''}`;
+    } catch (e) {
+      st.ping.text = `${kyivText(cfg.now())} · не вдалося (${String(e && e.name === 'AbortError' ? `немає відповіді ${Math.round(cfg.pingTimeoutMs / 1000)} с` : e && e.message || e).slice(0, 120)})`;
+      console.error('Тривога: Apps Script —', st.ping.text);
+    } finally {
+      clearTimeout(t);
+      st.ping.busy = false;
+    }
   }
 
   // --- Цикл опитування: рівно ОДИН запит до ukrainealarm за крок ---
@@ -375,6 +405,7 @@ function setupAlarm(app, opts = {}) {
       if (what === 'регіони' && e && e.rate) st.regionsRetryAt = cfg.now() + 2 * 60 * 1000;
       if (what === 'історія' && !(e && (e.rate || e.pause))) st.histQueue.shift();
     }
+    st.ping.p = pingAppsScript(); // у фоні
   }
   function loop() {
     if (stopped) return;
@@ -448,6 +479,7 @@ function setupAlarm(app, opts = {}) {
       'список тривог оновлено': kyivText(st.alertsAt),
       'історію оновлено': kyivText(st.historyAt),
       'крок опитування': `один запит раз на ${Math.round(cfg.slotMs * st.slow / 1000)} с${st.slow > 1 ? ' (сповільнено після «забагато запитів»)' : ''}`,
+      'push про тривогу (Apps Script)': !cfg.appScriptUrl ? 'не налаштовано' : st.ping.text + (st.ping.busy ? ' · надсилаємо…' : st.ping.due ? ' · чекає повтору' : st.ping.gaveUp ? ' · більше не повторюємо: Apps Script перевірить сам (тригер раз на 5 хв)' : ''),
       'режим': st.mode === 'all' ? 'повний список тривог' : `тривоги громади за ID (повний список API не віддає) до ${kyivText(st.modeUntil)}`,
       'запитів до ukrainealarm за годину': st.requests.filter(t => t > hourAgo).length,
       'остання помилка': st.lastError ? `${kyivText(st.lastError.at)} · ${st.lastError.what}: ${st.lastError.text}` : 'немає',
