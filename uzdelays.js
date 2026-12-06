@@ -9,6 +9,8 @@
 // кінцеві на цій лінії (напр. П'ятихатки → Дніпро); дальні скасовані з Дніпром на кінці віддаємо з позначкою
 // pathKnown: false — сайт покаже їх, лише якщо номер є в розкладі «Потяги».
 //
+// Для кожного поїзда — усі його зупинки (план, прогноз, відхилення, де вже проїхав): сайт показує розклад по зупинках.
+//
 // Як часто: УЗ оновлює таблиці раз на кілька хвилин. Сервер бере одну сторінку кожні 5 с по черзі (кожну — раз
 // на 15 с) і лише поки хтось дивиться: сайт питав /api/uz-delays протягом останніх 2 хв. Сайт питає наш сервер
 // раз на 5 с. Скільки б людей не відкрило вікно, до УЗ ходить тільки цей сервер.
@@ -125,7 +127,19 @@ function pickTrain(r, kind) {
     fc: r.fc, sched: r.sched, status: r.status, cancelled,
     reliability: r.reliability, reason: r.reason,
     pathKnown, line,
-    vil: v ? { dev: v.dev, fc: v.fc, sched: v.sched, passed: v.passed } : null
+    vil: v ? { dev: v.dev, fc: v.fc, sched: v.sched, passed: v.passed } : null,
+    // Усі зупинки — для розкладу по зупинках на сайті: відхилення, прогноз, план; passed — уже проїхав,
+    // here — остання пройдена (поїзд зараз між нею й наступною), our — станція нашої лінії. Порожні поля не пишемо
+    stops: r.stops.map(s => {
+      const o = { name: title(s.name) };
+      if (s.dev) o.dev = s.dev;
+      if (s.fc) o.fc = s.fc;
+      if (s.sched) o.sched = s.sched;
+      if (s.passed) o.passed = true;
+      if (s.here) o.here = true;
+      if (onLine(norm(s.name))) o.our = true;
+      return o;
+    })
   };
 }
 
