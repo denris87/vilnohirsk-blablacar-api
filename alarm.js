@@ -3,18 +3,21 @@
 // Дані — api.ukrainealarm.com. Ключ API лише тут, у змінній Railway ALARM_API_KEY: на сайт він не потрапляє,
 // і скільки б людей не відкрило сайт, до ukrainealarm ходить тільки цей сервер.
 //
-// Як працює:
-//  • ключ пропускає приблизно ОДИН запит на хвилину (другий раніше — HTTP 429), тож робимо рівно один запит
-//    за крок, крок — 65 с (змінна ALARM_SLOT_SEC). Здебільшого це /api/v3/alerts — усі регіони з тривогами;
-//    коли він свіжий — по черзі історія (по одному рівню) і раз на добу список регіонів;
-//  • тривогу для міста оголошують на рівні області, Кам'янського району або самої Вільногірської громади —
-//    стежимо за всіма трьома й пишемо, де саме оголошено;
-//  • історію (останні 25 тривог кожного з трьох рівнів, /api/v3/alerts/regionHistory) зводимо в спільні
-//    проміжки — раз на 30 хв і за 2 хв після зміни стану міста; початок і відбій тривоги в місті ще й
-//    записуємо самі, щойно їх побачили, — «Останні тривоги» не чекають на історію з API;
-//  • ID регіонів — з /api/v3/regions за назвами (раз на добу). За потреби їх можна задати вручну змінними
+// Як працює (якомога швидше):
+//  • ВЕБХУК: ukrainealarm сам надсилає події тривог і відбоїв на /api/alarm/hook/<секрет> (секрет виводимо з ключа,
+//    тож нових змінних не треба; адресу реєструємо в API самі). Початок тривоги в громаді (подія для області,
+//    Кам'янського району чи самої громади) — одразу: стан на сайті й push за секунди. ВІДБІЙ — лише після перевірки
+//    списком тривог: хибний «відбій» небезпечніший за хвилину затримки;
+//  • ОПИТУВАННЯ: ключ пропускає приблизно ОДИН запит на хвилину (другий раніше — HTTP 429), тож рівно один запит
+//    за крок, крок — 65 с (змінна ALARM_SLOT_SEC). Майже завжди це /api/v3/alerts — усі регіони з тривогами
+//    (історію більше не беремо: сайт її не показує). Раз на добу — список регіонів, після запуску — реєстрація вебхука;
+//  • тривогу, що прийшла вебхуком, але ще не з'явилася в списку тривог (API оновлює список трохи пізніше),
+//    тримаємо до 5 хв; список її підтвердив — далі все за списком;
+//  • ID регіонів — з /api/v3/regions за назвами. За потреби їх можна задати вручну змінними
 //    ALARM_OBLAST_ID, ALARM_RAION_ID, ALARM_HROMADA_ID.
 // Без ключа модуль нічого не запитує, а /api/alarm відповідає { ok: false, configured: false }.
+const crypto = require('crypto');
+const express = require('express');
 
 const CITY_NAMES = { oblast: /^дніпропетровська/, raion: /^кам'янський район/, hromada: /вільногірськ/ };
 // Поруч — громади області за назвою (якщо в списку регіонів такої не знайдеться, рядок просто не покажемо)
@@ -82,8 +85,6 @@ function setupAlarm(app, opts = {}) {
     key: String(opts.key != null ? opts.key : env.ALARM_API_KEY || '').trim(),
     // Крок: один запит до ukrainealarm; змінна ALARM_SLOT_SEC — щоб змінити без нового коду
     slotMs: opts.slotMs || (+env.ALARM_SLOT_SEC > 0 ? +env.ALARM_SLOT_SEC * 1000 : 65000),
-    historyMs: opts.historyMs || 30 * 60 * 1000, // історія трьох рівнів
-    historyAfterMs: opts.historyAfterMs || 2 * 60 * 1000, // після зміни стану міста
     regionsMs: opts.regionsMs || 24 * 3600 * 1000,
     regionsRetryMs: opts.regionsRetryMs || 10 * 60 * 1000,
     authPauseMs: opts.authPauseMs || 10 * 60 * 1000, // ключ не прийняли — не смикаємо API щокроку
@@ -96,8 +97,16 @@ function setupAlarm(app, opts = {}) {
     appScriptUrl: String(opts.appScriptUrl || env.APP_SCRIPT_URL || '').trim(),
     pingTimeoutMs: opts.pingTimeoutMs || 30000,
     pingRetryMs: opts.pingRetryMs || 10 * 60 * 1000,
+    // Вебхук: публічна адреса сервера (Railway дає її в RAILWAY_PUBLIC_DOMAIN), а без неї — з першого запиту сайту
+    hookBase: String(opts.hookBase != null ? opts.hookBase : env.ALARM_HOOK_BASE || (env.RAILWAY_PUBLIC_DOMAIN ? 'https://' + env.RAILWAY_PUBLIC_DOMAIN : '')).replace(/\/+$/, ''),
+    hookOn: opts.hook !== false && env.ALARM_WEBHOOK !== 'off',
+    hookHoldMs: opts.hookHoldMs || 5 * 60 * 1000,      // тримаємо тривогу з вебхука, поки її не підтвердить список
+    hookMaxAgeMs: opts.hookMaxAgeMs || 10 * 60 * 1000, // старіші події (запізнилися) — не зважаємо
+    hookRetryMs: opts.hookRetryMs || 60 * 60 * 1000,   // реєстрація не вдалася — спробуємо за годину
     now: opts.now || Date.now
   };
+  // Секрет в адресі вебхука: його знаємо лише ми й ukrainealarm (виводимо з ключа — стабільний між перезапусками)
+  const hookSecret = cfg.key ? crypto.createHmac('sha256', cfg.key).update('vilnohirsk-alarm-webhook').digest('hex').slice(0, 32) : '';
   const st = {
     flat: new Map(), ids: null, regionsAt: 0, regionsRetryAt: 0, regionsDiag: null,
     alerts: null, alertsAt: 0, own: [], ownOpen: null,
@@ -105,8 +114,10 @@ function setupAlarm(app, opts = {}) {
     // а сусідів (район, громади поруч, області) — по одному за вільний крок
     mode: 'all', allFails: 0, modeUntil: 0, perRegion: new Map(), rot: 0,
     ping: { due: false, dueAt: 0, gaveUp: false, busy: false, p: null, text: 'ще не було' },
-    history: null, historyAt: 0, historyDue: 0, cityActive: null, cityKey: null, calmAt: 0,
-    histParts: {}, histQueue: [],
+    cityActive: null, cityKey: null, calmAt: 0,
+    // Вебхук: тривоги, що прийшли подією, але ще не в списку (id:тип → { id, type, since, until }), і журнал подій
+    hookAlerts: new Map(),
+    hook: { state: 'pending', tries: 0, retryAt: 0, at: 0, text: 'ще не реєстрували', count: 0, lastAt: 0, recent: [], ours: [], headers: '' },
     pausedUntil: 0, lastError: null, requests: [], started: cfg.now(), slow: 1, rateAt: 0
   };
   let timer = null, stopped = false;
@@ -134,6 +145,23 @@ function setupAlarm(app, opts = {}) {
       }
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       return await r.json();
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw new Error(`ukrainealarm не відповів за ${Math.round(cfg.timeoutMs / 1000)} с`);
+      throw e;
+    } finally {
+      clearTimeout(t);
+    }
+  }
+
+  async function apiSend(method, path, body) {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), cfg.timeoutMs);
+    st.requests.push(cfg.now());
+    try {
+      const r = await fetch(cfg.base + path, { method, headers: { Authorization: cfg.key, 'Content-Type': 'application/json', Accept: '*/*' }, body: JSON.stringify(body), signal: ctrl.signal });
+      const text = hide(await r.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 160);
+      if (r.status === 429) { st.slow = 2; st.rateAt = cfg.now(); throw Object.assign(new Error('забагато запитів (HTTP 429)'), { rate: true }); }
+      return { ok: r.ok, status: r.status, text };
     } catch (e) {
       if (e && e.name === 'AbortError') throw new Error(`ukrainealarm не відповів за ${Math.round(cfg.timeoutMs / 1000)} с`);
       throw e;
@@ -274,22 +302,7 @@ function setupAlarm(app, opts = {}) {
     return { status: 'calm', since: null, types: [], where: [] };
   }
 
-  // --- Історія: тривоги області, району й громади, зведені в спільні проміжки ---
-  // Історію беремо по одному рівню за крок опитування (область → район → громада), а не трьома запитами підряд
-  async function loadHistoryLevel(level) {
-    const d = await api(`/api/v3/alerts/regionHistory?regionId=${encodeURIComponent(st.ids[level])}`);
-    const out = [];
-    for (const reg of Array.isArray(d) ? d : [d]) {
-      for (const a of Array.isArray(reg && reg.alarms) ? reg.alarms : []) {
-        const s = toMs(a.startDate);
-        const e = a.isContinue ? null : toMs(a.endDate);
-        if (!s || (!a.isContinue && (!e || e < s))) continue;
-        out.push({ s, e, type: String(a.alertType || 'UNKNOWN').toUpperCase(), level });
-      }
-    }
-    st.histParts[level] = out;
-    st.history = [].concat(st.histParts.oblast || [], st.histParts.raion || [], st.histParts.hromada || []);
-  }
+  // --- Проміжки тривог (власні записи початку й відбою) ---
   function mergePeriods(list, now) {
     const arr = list.map(p => ({ s: p.s, e: p.e == null ? now : Math.min(p.e, now), open: p.e == null, types: new Set([p.type]), levels: new Set([p.level]) }))
       .filter(p => p.e >= p.s).sort((a, b) => a.s - b.s);
@@ -322,21 +335,93 @@ function setupAlarm(app, opts = {}) {
       st.alerts = [].concat(...[...st.perRegion.values()].map(v => (Array.isArray(v) ? v : [])));
     }
     st.alertsAt = cfg.now();
-    // Тривога в місті почалась, скінчилась чи перейшла на інший рівень — згодом оновимо й історію з API
-    const c = regionStatus(st.ids.hromada, declared(st.alerts));
+    // Тривоги з вебхука: список їх уже має — підтверджено (далі все за списком); не має, а 5 хв минуло — знімаємо
+    const listed = declared(st.alerts);
+    for (const [k, h] of st.hookAlerts) {
+      if ((listed.get(h.id) || new Map()).has(h.type) || cfg.now() > h.until) st.hookAlerts.delete(k);
+    }
+    cityUpdate();
+  }
+  // Усе, що оголошено зараз: список тривог + ще не підтверджені тривоги з вебхука
+  function declaredNow() {
+    const dec = declared(st.alerts);
+    const now = cfg.now();
+    for (const h of st.hookAlerts.values()) {
+      if (now > h.until) continue;
+      if (!dec.has(h.id)) dec.set(h.id, new Map());
+      if (!dec.get(h.id).has(h.type)) dec.get(h.id).set(h.type, h.since);
+    }
+    return dec;
+  }
+  // Стан міста змінився (почалась тривога чи скінчилась) — позначка для push і власний запис початку й відбою
+  function cityUpdate() {
+    if (!st.ids) return false;
+    const c = regionStatus(st.ids.hromada, declaredNow());
     const key = c.where.map(w => w.id + ':' + w.type).sort().join(',');
     const active = c.status === 'alarm';
-    if (st.cityKey !== null && key !== st.cityKey) {
-      st.historyDue = cfg.now() + cfg.historyAfterMs;
-      if (!active) st.calmAt = cfg.now();
-    }
-    if (st.cityActive !== null && active !== st.cityActive) Object.assign(st.ping, { due: true, dueAt: cfg.now(), gaveUp: false }); // тривога почалась чи скінчилась — push
-    // Власний запис: початок — щойно побачили тривогу, відбій — щойно її не стало
+    const changed = st.cityActive !== null && active !== st.cityActive;
+    if (st.cityKey !== null && key !== st.cityKey && !active) st.calmAt = cfg.now();
+    if (changed) Object.assign(st.ping, { due: true, dueAt: cfg.now(), gaveUp: false }); // тривога почалась чи скінчилась — push
     if (active && !st.ownOpen) { st.ownOpen = { s: c.since || cfg.now(), e: null, type: c.types[0] || 'UNKNOWN', level: levelOfId(c.where[0].id) }; st.own.push(st.ownOpen); }
     if (!active && st.ownOpen) { st.ownOpen.e = cfg.now(); st.ownOpen = null; }
     if (st.own.length > 50) st.own.splice(0, st.own.length - 50);
     st.cityKey = key;
     st.cityActive = active;
+    return changed;
+  }
+
+  // --- Вебхук ukrainealarm: події тривог і відбоїв по всій Україні ---
+  // Значення status у документації не наведено — розпізнаємо лише очевидні слова; решта — просто запис у журнал
+  const HOOK_END = ['deactivate', 'deactivated', 'deactivation', 'inactive', 'end', 'ended', 'finish', 'finished', 'stop', 'stopped', 'off', 'cancel', 'canceled', 'cancelled', 'clear', 'cleared', 'removed', 'alertend', 'alarmend', 'відбій'];
+  const HOOK_START = ['activate', 'activated', 'activation', 'active', 'start', 'started', 'begin', 'on', 'new', 'alertstart', 'alarmstart', 'тривога'];
+  function hookKind(ev) {
+    const s = String(ev && ev.status || '').toLowerCase().replace(/[^a-zа-яіїєґ]/g, '');
+    if (HOOK_END.includes(s)) return 'end';
+    if (!HOOK_START.includes(s)) return '';
+    if (Array.isArray(ev.activeAlertLevels) && !ev.activeAlertLevels.length) return ''; // «почалась», але активних рівнів немає — не віримо
+    return 'start';
+  }
+  function hookEvent(ev, headerNames) {
+    const now = cfg.now();
+    st.hook.count++; st.hook.lastAt = now;
+    if (headerNames) st.hook.headers = headerNames;
+    const id = String(ev && ev.regionId != null ? ev.regionId : '');
+    const type = String(ev && ev.alarmType || 'UNKNOWN').toUpperCase().replace(/[^A-Z_]/g, '').slice(0, 20) || 'UNKNOWN';
+    const created = toMs(ev && ev.createdAt) || now;
+    const kind = hookKind(ev);
+    const line = `${kyivText(now)} · ${String(ev && ev.status || '?').slice(0, 20)} · регіон ${id.slice(0, 12) || '?'} · ${type} · ${kyivText(created)}`;
+    st.hook.recent.unshift(line); st.hook.recent.length = Math.min(st.hook.recent.length, 8);
+    const ours = !!st.ids && [st.ids.oblast, st.ids.raion, st.ids.hromada].includes(id);
+    if (!ours) return;
+    let action = 'лише запис';
+    if (kind === 'start' && now - created > cfg.hookMaxAgeMs) action = 'стара подія — не зважаємо';
+    else if (kind === 'start') {
+      const k = id + ':' + type;
+      if (!st.hookAlerts.has(k) && !(declared(st.alerts).get(id) || new Map()).has(type)) {
+        st.hookAlerts.set(k, { id, type, since: Math.min(created, now), until: now + cfg.hookHoldMs });
+        action = cityUpdate() ? 'ТРИВОГА — одразу на сайті й push' : 'тривога (у місті вже була)';
+      } else action = 'уже знаємо';
+    } else if (kind === 'end') {
+      const k = id + ':' + type;
+      // Відбій — за списком тривог; одразу знімаємо лише ще не підтверджену списком тривогу з вебхука
+      if (st.hookAlerts.has(k)) { st.hookAlerts.delete(k); action = cityUpdate() ? 'відбій непідтвердженої тривоги' : 'відбій (у місті ще тривога)'; }
+      else action = 'відбій — чекаємо підтвердження списком';
+    }
+    st.hook.ours.unshift(`${line} → ${action}`); st.hook.ours.length = Math.min(st.hook.ours.length, 8);
+    if (st.ping.due) st.ping.p = pingAppsScript(); // push — не чекаючи кроку опитування
+  }
+  // Зареєструвати адресу вебхука в ukrainealarm (один запит у вільний крок): POST, а якщо не вийшло — PATCH
+  async function hookRegister() {
+    const url = `${cfg.hookBase}/api/alarm/hook/${hookSecret}`;
+    const method = st.hook.tries % 2 === 0 ? 'POST' : 'PATCH';
+    st.hook.tries++;
+    const r = await apiSend(method, '/api/v3/webhook', { webHookUrl: url });
+    if (r.ok) {
+      Object.assign(st.hook, { state: 'ok', tries: 0, at: cfg.now(), text: `зареєстровано ${kyivText(cfg.now())} (${method})` });
+      return;
+    }
+    st.hook.text = `${method}: HTTP ${r.status}${r.text ? ' · ' + r.text : ''}`;
+    if (r.status === 401 || r.status === 403 || st.hook.tries >= 2) { st.hook.state = 'error'; st.hook.tries = 0; st.hook.retryAt = cfg.now() + cfg.hookRetryMs; }
   }
 
   // --- Push: «смикнути» Apps Script — він сам прочитає /api/alarm і, якщо стан справді змінився, розішле push ---
@@ -352,6 +437,8 @@ function setupAlarm(app, opts = {}) {
       const r = await fetch(cfg.appScriptUrl, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ formType: 'alarm_check' }), signal: ctrl.signal });
       const d = await r.json().catch(() => null);
       if (!d || d.status !== 'ok') throw new Error(d && (d.message || d.status) || 'HTTP ' + r.status);
+      // Apps Script щойно перевіряв (не частіше разу на 15 с) — цю зміну міг ще не бачити: повторимо наступним кроком
+      if (d.skipped === 'throttled') { st.ping.text = `${kyivText(cfg.now())} · Apps Script щойно перевіряв — повторимо`; return; }
       st.ping.due = false;
       st.ping.text = `${kyivText(cfg.now())} · ok${d.title ? ' · ' + d.title : d.skipped ? ' · ' + d.skipped : d.first ? ' · перша перевірка, стан запам’ятовано' : ''}`;
     } catch (e) {
@@ -364,19 +451,16 @@ function setupAlarm(app, opts = {}) {
   }
 
   // --- Цикл опитування: рівно ОДИН запит до ukrainealarm за крок ---
-  // Найважливіше — список тривог. Коли він свіжий (щойно отриманий), крок віддаємо історії (по рівню)
-  // чи раз на добу — списку регіонів; наступний крок — знову список тривог.
+  // Майже завжди — список тривог. Коли він свіжий (щойно отриманий), крок можна віддати раз на добу списку
+  // регіонів чи після запуску — реєстрації вебхука; наступний крок — знову список тривог.
   async function tick() {
     if (stopped || !cfg.key) return;
     const now = cfg.now();
     if (now < st.pausedUntil) return;
     if (!st.ids && cfg.fallback) useFallback();
     if (st.slow > 1 && now - st.rateAt > cfg.slowDecayMs) { st.slow = 1; st.rateAt = now; }
-    if (st.ids && !st.histQueue.length && (st.history == null || now - st.historyAt > cfg.historyMs || (st.historyDue && now >= st.historyDue))) {
-      st.historyDue = 0;
-      st.historyAt = now;
-      st.histQueue = ['oblast', 'raion', 'hromada'];
-    }
+    if (st.hook.state === 'error' && now >= st.hook.retryAt) st.hook.state = 'pending';
+    const hookDue = cfg.hookOn && !!cfg.hookBase && !!hookSecret && st.hook.state === 'pending';
     const fresh = !!st.alerts && now - st.alertsAt < cfg.slotMs * st.slow * 1.5;
     const regionsDue = now >= st.regionsRetryAt && (!st.ids || st.idsFallback || now - st.regionsAt > cfg.regionsMs);
     let what = 'тривоги';
@@ -387,23 +471,17 @@ function setupAlarm(app, opts = {}) {
         st.idsFallback = false;
       } else if (!st.ids) {
         return;
-      } else if (fresh && st.histQueue.length) {
-        what = 'історія';
-        await loadHistoryLevel(st.histQueue[0]);
-        st.histQueue.shift();
-      } else if (fresh && st.mode === 'region') {
-        const ids = [...new Set([st.ids.raion, st.ids.oblast].concat(st.ids.near.map(n => n.id), st.ids.oblasts.map(o => o.id)))].filter(id => id !== st.ids.hromada);
-        const id = ids[st.rot++ % ids.length];
-        st.perRegion.set(id, await api(`/api/v3/alerts/${encodeURIComponent(id)}`));
-        st.alerts = [].concat(...[...st.perRegion.values()].map(v => (Array.isArray(v) ? v : [])));
+      } else if (fresh && hookDue) {
+        what = 'вебхук';
+        await hookRegister();
       } else {
         await loadAlerts();
       }
     } catch (e) {
       fail(what, e);
-      // «Забагато запитів» на регіонах — повторимо за 2 хв, а не за 10; історію — тим самим рівнем наступного разу
+      // «Забагато запитів» на регіонах — повторимо за 2 хв, а не за 10
       if (what === 'регіони' && e && e.rate) st.regionsRetryAt = cfg.now() + 2 * 60 * 1000;
-      if (what === 'історія' && !(e && (e.rate || e.pause))) st.histQueue.shift();
+      if (what === 'вебхук' && !(e && e.rate)) { st.hook.state = 'error'; st.hook.tries = 0; st.hook.retryAt = cfg.now() + cfg.hookRetryMs; st.hook.text = 'не вдалося: ' + hide(e && e.message || e).slice(0, 120); }
     }
     st.ping.p = pingAppsScript(); // у фоні
   }
@@ -417,14 +495,12 @@ function setupAlarm(app, opts = {}) {
     const now = cfg.now();
     if (!cfg.key) return { ok: false, configured: false };
     if (!st.ids || !st.alerts) return { ok: false, configured: true, error: st.lastError ? st.lastError.what : 'starting' };
-    const dec = declared(st.alerts);
+    const dec = declaredNow();
     const levelOf = (id) => (id === st.ids.oblast ? 'oblast' : id === st.ids.raion ? 'raion' : id === st.ids.hromada ? 'hromada' : 'other');
     const c = regionStatus(st.ids.hromada, dec);
     const active = c.status === 'alarm';
-    // Історія оновлюється рідше за стан: якщо в ній тривога ще «йде», а в місті вже тихо — закриваємо її
-    // моментом, коли побачили відбій. Поточну тривогу, якої в історії ще немає, додаємо з живих даних
-    const hist = (st.history || []).concat(st.own)
-      .map(p => (!active && p.e == null ? Object.assign({}, p, { e: Math.max(p.s, st.calmAt || st.historyAt) }) : p));
+    // Проміжки — з власних записів (початок і відбій, щойно їх побачили); поточну тривогу додаємо з живих даних
+    const hist = st.own.map(p => (!active && p.e == null ? Object.assign({}, p, { e: Math.max(p.s, st.calmAt || now) }) : p));
     if (active && c.since) hist.push({ s: c.since, e: null, type: c.types[0] || 'UNKNOWN', level: levelOf(c.where[0].id) });
     const periods = mergePeriods(hist, now);
     let since = c.since;
@@ -477,7 +553,12 @@ function setupAlarm(app, opts = {}) {
       ...(st.regionsDiag && !st.ids ? { 'діагностика регіонів': st.regionsDiag } : {}),
       'зараз у місті': !snap.ok ? 'немає даних' : snap.city.active ? `тривога з ${kyivText(toMs(snap.city.since))} (${snap.city.where.map(w => w.name).join(', ')})` : 'тривоги немає',
       'список тривог оновлено': kyivText(st.alertsAt),
-      'історію оновлено': kyivText(st.historyAt),
+      'вебхук ukrainealarm': !cfg.hookOn ? 'вимкнено (ALARM_WEBHOOK=off)' : !cfg.hookBase ? 'чекаємо адресу сервера (з першого запиту сайту)' : st.hook.state === 'ok' ? st.hook.text : st.hook.state === 'error' ? `${st.hook.text} · повторимо о ${kyivText(st.hook.retryAt)}` : 'реєструємо…' + (st.hook.tries ? ` (${st.hook.text})` : ''),
+      'вебхук: подій отримано': st.hook.count ? `${st.hook.count} · остання ${kyivText(st.hook.lastAt)}` : 'ще не було',
+      'вебхук: події області, району й громади': st.hook.ours.length ? st.hook.ours : 'ще не було',
+      'вебхук: останні події по Україні': st.hook.recent.length ? st.hook.recent : 'ще не було',
+      ...(st.hook.headers ? { 'вебхук: заголовки запиту': st.hook.headers } : {}),
+      'тривоги з вебхука, ще не в списку': st.hookAlerts.size ? [...st.hookAlerts.values()].map(h => `регіон ${h.id} · ${h.type} · тримаємо до ${kyivText(h.until)}`) : 'немає',
       'крок опитування': `один запит раз на ${Math.round(cfg.slotMs * st.slow / 1000)} с${st.slow > 1 ? ' (сповільнено після «забагато запитів»)' : ''}`,
       'push про тривогу (Apps Script)': !cfg.appScriptUrl ? 'не налаштовано' : st.ping.text + (st.ping.busy ? ' · надсилаємо…' : st.ping.due ? ' · чекає повтору' : st.ping.gaveUp ? ' · більше не повторюємо: Apps Script перевірить сам (тригер раз на 5 хв)' : ''),
       'режим': st.mode === 'all' ? 'повний список тривог' : `тривоги громади за ID (повний список API не віддає) до ${kyivText(st.modeUntil)}`,
@@ -488,7 +569,22 @@ function setupAlarm(app, opts = {}) {
     };
   }
 
-  app.get('/api/alarm', (req, res) => { res.set('Cache-Control', 'no-store'); res.json(snapshot()); });
+  // Публічна адреса сервера для вебхука — якщо Railway не дав її змінною, беремо з першого запиту сайту
+  const learnBase = (req) => {
+    if (cfg.hookBase) return;
+    const host = String(req.get('host') || '').toLowerCase();
+    if (/^[a-z0-9.-]+\.up\.railway\.app$/.test(host)) cfg.hookBase = 'https://' + host;
+  };
+  app.get('/api/alarm', (req, res) => { learnBase(req); res.set('Cache-Control', 'no-store'); res.json(snapshot()); });
+  const hookOk = (s) => { const a = Buffer.from(String(s || '')), b = Buffer.from(hookSecret); return !!hookSecret && a.length === b.length && crypto.timingSafeEqual(a, b); };
+  app.post('/api/alarm/hook/:secret', express.text({ type: () => true, limit: '64kb' }), (req, res) => {
+    if (!hookOk(req.params.secret)) return res.status(404).json({ error: 'Не знайдено' });
+    res.json({ ok: true }); // відповідаємо одразу, подію розбираємо після
+    let body = req.body;
+    if (typeof body === 'string') { try { body = JSON.parse(body || '{}'); } catch (e) { body = {}; } }
+    const headerNames = Object.keys(req.headers).filter(h => !/^(host|content-length|connection|accept-encoding|x-forwarded-|x-real-ip|x-railway|cf-|true-client-ip)/.test(h)).sort().join(', ').slice(0, 300);
+    for (const ev of (Array.isArray(body) ? body : [body]).slice(0, 50)) { try { hookEvent(ev || {}, headerNames); } catch (e) { console.error('Тривога (вебхук):', e.message); } }
+  });
   app.get('/api/alarm-status', (req, res) => { res.set('Cache-Control', 'no-store'); res.json(statusPage()); });
 
   if (cfg.key) {
@@ -498,7 +594,7 @@ function setupAlarm(app, opts = {}) {
   }
 
   return {
-    snapshot, statusPage, tick,
+    snapshot, statusPage, tick, hookEvent, hookSecret,
     stop() { stopped = true; clearTimeout(timer); },
     _state: st
   };
