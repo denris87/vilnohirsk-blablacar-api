@@ -97,6 +97,7 @@ function setupAlarm(app, opts = {}) {
     appScriptUrl: String(opts.appScriptUrl || env.APP_SCRIPT_URL || '').trim(),
     pingTimeoutMs: opts.pingTimeoutMs || 30000,
     pingRetryMs: opts.pingRetryMs || 10 * 60 * 1000,
+    pingThrottleMs: opts.pingThrottleMs || 16000, // Apps Script перевіряє не частіше разу на 15 с
     // Вебхук: публічна адреса сервера (Railway дає її в RAILWAY_PUBLIC_DOMAIN), а без неї — з першого запиту сайту
     hookBase: String(opts.hookBase != null ? opts.hookBase : env.ALARM_HOOK_BASE || (env.RAILWAY_PUBLIC_DOMAIN ? 'https://' + env.RAILWAY_PUBLIC_DOMAIN : '')).replace(/\/+$/, ''),
     hookOn: opts.hook !== false && env.ALARM_WEBHOOK !== 'off',
@@ -120,7 +121,7 @@ function setupAlarm(app, opts = {}) {
     hook: { state: 'pending', tries: 0, retryAt: 0, at: 0, text: 'ще не реєстрували', count: 0, lastAt: 0, recent: [], ours: [], headers: '' },
     pausedUntil: 0, lastError: null, requests: [], started: cfg.now(), slow: 1, rateAt: 0
   };
-  let timer = null, stopped = false;
+  let timer = null, pingTimer = null, stopped = false;
 
   const hide = (s) => (cfg.key ? String(s).split(cfg.key).join('***') : String(s));
   function fail(what, e) {
@@ -438,7 +439,15 @@ function setupAlarm(app, opts = {}) {
       const d = await r.json().catch(() => null);
       if (!d || d.status !== 'ok') throw new Error(d && (d.message || d.status) || 'HTTP ' + r.status);
       // Apps Script щойно перевіряв (не частіше разу на 15 с) — цю зміну міг ще не бачити: повторимо наступним кроком
-      if (d.skipped === 'throttled') { st.ping.text = `${kyivText(cfg.now())} · Apps Script щойно перевіряв — повторимо`; return; }
+      if (d.skipped === 'throttled') {
+        st.ping.text = `${kyivText(cfg.now())} · Apps Script щойно перевіряв — повторимо за ${Math.round(cfg.pingThrottleMs / 1000)} с`;
+        // Не чекаємо кроку опитування (до 65 с): повтор, щойно мине пауза Apps Script
+        if (!pingTimer && !stopped) {
+          pingTimer = setTimeout(() => { pingTimer = null; if (!stopped) st.ping.p = pingAppsScript(); }, cfg.pingThrottleMs);
+          if (pingTimer.unref) pingTimer.unref();
+        }
+        return;
+      }
       st.ping.due = false;
       st.ping.text = `${kyivText(cfg.now())} · ok${d.title ? ' · ' + d.title : d.skipped ? ' · ' + d.skipped : d.first ? ' · перша перевірка, стан запам’ятовано' : ''}`;
     } catch (e) {
@@ -595,7 +604,7 @@ function setupAlarm(app, opts = {}) {
 
   return {
     snapshot, statusPage, tick, hookEvent, hookSecret,
-    stop() { stopped = true; clearTimeout(timer); },
+    stop() { stopped = true; clearTimeout(timer); clearTimeout(pingTimer); },
     _state: st
   };
 }
