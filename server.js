@@ -659,6 +659,9 @@ app.post('/tg/support', async (req, res) => {
 // Повітряна тривога для сайту (дані ukrainealarm.com, ключ — змінна ALARM_API_KEY): GET /api/alarm, GET /api/alarm-status
 require('./alarm').setupAlarm(app, { appScriptUrl: APP_SCRIPT_URL }); // push про тривогу — через Apps Script (Alarm.gs)
 
+// Затримки поїздів через Вільногірськ (дані uz-vezemo.uz.gov.ua): GET /api/uz-delays, GET /api/uz-delays-status
+require('./uzdelays').setupUzDelays(app);
+
 // Невідома адреса й зіпсований запит (наприклад, неправильний JSON) — коротка відповідь без подробиць
 app.use((req, res) => res.status(404).json({ error: 'Не знайдено' }));
 app.use((err, req, res, next) => {
