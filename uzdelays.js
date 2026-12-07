@@ -11,9 +11,14 @@
 //
 // Для кожного поїзда — усі його зупинки (план, прогноз, відхилення, де вже проїхав): сайт показує розклад по зупинках.
 //
-// Як часто: УЗ оновлює таблиці раз на кілька хвилин. Сервер бере одну сторінку кожні 5 с по черзі (кожну — раз
-// на 15 с) і лише поки хтось дивиться: сайт питав /api/uz-delays протягом останніх 2 хв. Сайт питає наш сервер
+// Як часто: УЗ оновлює таблиці раз на хвилину-кілька хвилин. Поки хтось дивиться (сайт питав /api/uz-delays протягом
+// останніх 2 хв), сервер бере одну сторінку кожні 5 с по черзі (кожну — раз на 15 с). Сайт питає наш сервер
 // раз на 5 с. Скільки б людей не відкрило вікно, до УЗ ходить тільки цей сервер.
+//
+// Історія затримки (поле hist у поїзда): коли УЗ змінила затримку і якою вона була. Самі сторінки УЗ часу зміни не
+// дають — сервер помічає зміну, порівнюючи свіжу таблицю з попередньою, і записує час оновлення таблиці УЗ. Щоб
+// історія була й тоді, коли людина лише відкрила сайт, сторінки з історією (типово — «Приміські») сервер бере й без
+// глядачів: раз на хвилину, а коли наших поїздів у таблиці немає (уночі) — раз на 5 хв.
 const PAGES = [
   { key: 'long', path: '/delayform', label: 'Дальні' },
   { key: 'regional', path: '/regional-delayform', label: 'Регіональні' },
@@ -49,6 +54,19 @@ function delayMin(s) {
   const v = +m[2] * 60 + +m[3];
   return m[1] === '-' || m[1] === '−' ? -v : v;
 }
+
+// Історія затримки: останні зміни кожного поїзда. Поїзд зник із таблиці на 3 год — забуваємо (наступного дня той
+// самий номер — уже інший рейс). Між двома таблицями, де бачили поїзд, понад 3 хв (збій, тиша) — точного часу зміни
+// не знаємо: пишемо, між якими оновленнями УЗ вона сталася.
+const HIST_MAX = 6;
+const HIST_FORGET_MS = 3 * 3600 * 1000;
+const HIST_GAP_MS = 3 * 60 * 1000;
+// «07 грудня 19:57» → «19:57»
+const hmOf = (s) => { const m = /(\d{1,2}):(\d{2})\s*$/.exec(String(s || '')); return m ? `${m[1].padStart(2, '0')}:${m[2]}` : null; };
+const kyivHm = (ms) => {
+  try { return new Intl.DateTimeFormat('uk-UA', { timeZone: 'Europe/Kyiv', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(ms)); }
+  catch (e) { return null; }
+};
 
 // Сторінка uz-vezemo → { updated: '06 грудня 17:04', rows: [усі поїзди таблиці з їхніми зупинками] }
 function parseDelayPage(html) {
@@ -148,15 +166,51 @@ function setupUzDelays(app, opts = {}) {
   const cfg = {
     base: String(opts.base || env.UZD_BASE || 'https://uz-vezemo.uz.gov.ua').replace(/\/+$/, ''),
     stepMs: opts.stepMs || (+env.UZD_STEP_SEC > 0 ? +env.UZD_STEP_SEC * 1000 : 5000),
-    idleMs: opts.idleMs || 2 * 60 * 1000,      // ніхто не дивиться 2 хв — до УЗ не ходимо
+    idleMs: opts.idleMs || 2 * 60 * 1000,      // ніхто не дивиться 2 хв — далі беремо лише сторінки з історією, рідко
     timeoutMs: opts.timeoutMs || 20000,
     staleMs: opts.staleMs || 5 * 60 * 1000,    // сторінку не вдається оновити довше — дані позначаємо застарілими
+    // Без глядачів — лише сторінки з історією затримки: раз на bgMs (UZD_BG_SEC, 0 — не брати), без наших поїздів — раз на bgIdleMs
+    bgPages: String(opts.bgPages != null ? opts.bgPages : env.UZD_BG_PAGES != null ? env.UZD_BG_PAGES : 'suburban').split(',').map(s => s.trim()).filter(Boolean),
+    bgMs: opts.bgMs != null ? opts.bgMs : env.UZD_BG_SEC != null && env.UZD_BG_SEC !== '' && +env.UZD_BG_SEC >= 0 ? +env.UZD_BG_SEC * 1000 : 60 * 1000,
+    bgIdleMs: opts.bgIdleMs || 5 * 60 * 1000,
     on: opts.on !== false && env.UZD_OFF !== '1',
     now: opts.now || Date.now
   };
-  const st = { idx: 0, lastClientAt: 0, busy: new Set(), requests: [], started: cfg.now(), pages: {} };
+  const st = { idx: 0, lastClientAt: 0, busy: new Set(), requests: [], started: cfg.now(), pages: {}, hist: new Map() };
   PAGES.forEach(p => { st.pages[p.key] = { at: 0, tryAt: 0, nextAt: 0, fails: 0, error: null, updated: null, total: 0, trains: [] }; });
   let timer = null, stopped = false;
+
+  // Історія затримки поїздів сторінки (лише сторінок із bgPages — їх беремо й без глядачів, тож дірок майже немає).
+  // Запис: t — час оновлення таблиці УЗ, де вперше побачили ці значення; d — затримка поїзда (як у таблиці),
+  // v — відхилення у Вільногірську (немає зупинки — null); s: 1 — перший запис (відтоді бачимо поїзд, це не зміна);
+  // g — зміна сталася десь між оновленням УЗ g і t (поїзд довше не бачили). Додаємо запис, лише коли d чи v змінились.
+  function track(p, trains, updated) {
+    if (!cfg.bgPages.includes(p.key)) return;
+    const now = cfg.now(), t0 = hmOf(updated) || kyivHm(now) || '';
+    for (const t of trains) {
+      const key = `${p.key}|${t.number}|${t.date || ''}|${t.from}|${t.to}`;
+      const d = t.delayMin, v = t.vil ? delayMin(t.vil.dev) : null;
+      const np = t.stops.filter(s => s.passed).length;
+      let h = st.hist.get(key);
+      // Той самий номер, але новий рейс: давно не бачили або пройдених зупинок поменшало
+      if (h && (now - h.seenAt > HIST_FORGET_MS || np < h.np)) h = null;
+      if (!h) {
+        h = { log: [{ t: t0, d, v, s: 1 }] };
+        st.hist.set(key, h);
+      } else {
+        const last = h.log[h.log.length - 1];
+        if (last.d !== d || last.v !== v) {
+          const e = { t: t0, d, v };
+          if (now - h.seenAt > HIST_GAP_MS && h.seenT && h.seenT !== t0) e.g = h.seenT;
+          h.log.push(e);
+          if (h.log.length > HIST_MAX) h.log.splice(0, h.log.length - HIST_MAX);
+        }
+      }
+      h.seenAt = now; h.seenT = t0; h.np = np;
+      t.hist = h.log.map(e => Object.assign({}, e));
+    }
+    for (const [k, h] of st.hist) if (now - h.seenAt > HIST_FORGET_MS) st.hist.delete(k);
+  }
 
   async function loadPage(p) {
     const ps = st.pages[p.key];
@@ -174,10 +228,9 @@ function setupUzDelays(app, opts = {}) {
       if (!r.ok) throw new Error('HTTP ' + r.status);
       const page = parseDelayPage(await r.text());
       if (!page.rows) throw new Error('на сторінці немає таблиці затримок');
-      Object.assign(ps, {
-        at: cfg.now(), fails: 0, error: null, nextAt: 0, updated: page.updated, total: page.rows.length,
-        trains: page.rows.map(row => pickTrain(row, p.key)).filter(Boolean)
-      });
+      const trains = page.rows.map(row => pickTrain(row, p.key)).filter(Boolean);
+      track(p, trains, page.updated);
+      Object.assign(ps, { at: cfg.now(), fails: 0, error: null, nextAt: 0, updated: page.updated, total: page.rows.length, trains });
     } catch (e) {
       ps.fails++;
       ps.error = e && e.name === 'AbortError' ? `немає відповіді ${Math.round(cfg.timeoutMs / 1000)} с` : String(e && e.message || e).slice(0, 120);
@@ -190,13 +243,24 @@ function setupUzDelays(app, opts = {}) {
   }
 
   const watching = () => cfg.now() - st.lastClientAt <= cfg.idleMs;
-  // Крок: одна сторінка по черзі (пропускаємо ту, що після збою чекає паузи)
+  // Як часто брати сторінку з історією без глядачів: є наші поїзди — раз на bgMs, немає — раз на bgIdleMs
+  const bgEvery = (p) => (st.pages[p.key].trains.length ? cfg.bgMs : Math.max(cfg.bgMs, cfg.bgIdleMs));
+  // Крок: поки дивляться — одна сторінка по черзі (пропускаємо ту, що після збою чекає паузи);
+  // ніхто не дивиться — лише сторінки з історією затримки, рідко
   async function tick() {
-    if (stopped || !cfg.on || !watching()) return;
+    if (stopped || !cfg.on) return;
     const now = cfg.now();
-    for (let i = 0; i < PAGES.length; i++) {
-      const p = PAGES[st.idx++ % PAGES.length];
-      if (now >= st.pages[p.key].nextAt) { await loadPage(p); return; }
+    if (watching()) {
+      for (let i = 0; i < PAGES.length; i++) {
+        const p = PAGES[st.idx++ % PAGES.length];
+        if (now >= st.pages[p.key].nextAt) { await loadPage(p); return; }
+      }
+      return;
+    }
+    if (!(cfg.bgMs > 0)) return;
+    for (const p of PAGES) {
+      const ps = st.pages[p.key];
+      if (cfg.bgPages.includes(p.key) && now >= ps.nextAt && now - ps.tryAt >= bgEvery(p)) { await loadPage(p); return; }
     }
   }
   function loop() {
@@ -237,17 +301,24 @@ function setupUzDelays(app, opts = {}) {
   function statusPage() {
     const now = cfg.now();
     st.requests = st.requests.filter(x => now - x < 3600 * 1000);
+    const bg = PAGES.filter(p => cfg.bgPages.includes(p.key));
+    const quiet = cfg.bgMs > 0 && bg.length
+      ? `ніхто не дивиться — ${bg.map(p => `«${p.label}»`).join(', ')} беремо для історії затримок: ${bg.map(p => `раз на ${Math.round(bgEvery(p) / 1000)} с`).join(', ')}`
+      : 'ніхто не дивиться — до УЗ не ходимо';
     const out = {
       'джерело': cfg.base,
-      'стан': !cfg.on ? 'вимкнено (UZD_OFF=1)' : watching() ? `оновлюємо: одна сторінка кожні ${Math.round(cfg.stepMs / 1000)} с` : 'ніхто не дивиться — до УЗ не ходимо',
+      'стан': !cfg.on ? 'вимкнено (UZD_OFF=1)' : watching() ? `оновлюємо: одна сторінка кожні ${Math.round(cfg.stepMs / 1000)} с` : quiet,
       'останній запит сайту': kyiv(st.lastClientAt),
       'запитів до УЗ за годину': st.requests.length
     };
+    // Затримка для людей: 88 → «+1:28», -5 → «-0:05», немає → «—»
+    const fmt = (m) => (m == null ? '—' : `${m < 0 ? '-' : '+'}${Math.floor(Math.abs(m) / 60)}:${String(Math.abs(m) % 60).padStart(2, '0')}`);
+    const histText = (h) => h.map(e => `${e.g ? e.g + '…' : ''}${e.t} ${fmt(e.d)}${e.v != null && e.v !== e.d ? ` (Вільногірськ ${fmt(e.v)})` : ''}${e.s ? ' — почали стежити' : ''}`).join(' → ');
     PAGES.forEach(p => {
       const ps = st.pages[p.key];
       out[`${p.label}: перевірено`] = ps.at ? `${kyiv(ps.at)} · УЗ оновила: ${ps.updated || '?'} · поїздів у таблиці ${ps.total}, на нашій лінії ${ps.trains.length}` : 'ще не було';
       if (ps.error) out[`${p.label}: помилка`] = `${ps.error} (спроба ${kyiv(ps.tryAt)}, наступна не раніше ${kyiv(ps.nextAt)})`;
-      if (ps.trains.length) out[`${p.label}: поїзди`] = ps.trains.map(t => `${t.number} ${t.from} → ${t.to} · ${t.cancelled ? 'скасовано' : t.delay || 'без затримки'}${t.vil ? ' · Вільногірськ ' + (t.vil.fc || '?') : ''}${t.pathKnown ? '' : ' · маршрут невідомий'}`);
+      if (ps.trains.length) out[`${p.label}: поїзди`] = ps.trains.map(t => `${t.number} ${t.from} → ${t.to} · ${t.cancelled ? 'скасовано' : t.delay || 'без затримки'}${t.vil ? ' · Вільногірськ ' + (t.vil.fc || '?') : ''}${t.pathKnown ? '' : ' · маршрут невідомий'}${t.hist ? ' · історія: ' + histText(t.hist) : ''}`);
     });
     out['працює від'] = kyiv(st.started);
     return out;
@@ -255,8 +326,9 @@ function setupUzDelays(app, opts = {}) {
 
   app.get('/api/uz-delays', async (req, res) => {
     const p = wake();
-    // Зовсім без даних (щойно запустилися) — чекаємо першого завантаження, але не довше 8 с
-    if (p && !PAGES.some(x => st.pages[x.key].at)) await Promise.race([p, new Promise(r => setTimeout(r, 8000))]);
+    // Якоїсь сторінки ще жодного разу не брали (щойно запустилися, а без глядачів беремо лише «Приміські») —
+    // чекаємо першого завантаження, але не довше 8 с
+    if (p && PAGES.some(x => !st.pages[x.key].at)) await Promise.race([p, new Promise(r => setTimeout(r, 8000))]);
     res.set('Cache-Control', 'no-store');
     res.json(snapshot());
   });
