@@ -326,9 +326,10 @@ function setupUzDelays(app, opts = {}) {
 
   app.get('/api/uz-delays', async (req, res) => {
     const p = wake();
-    // Якоїсь сторінки ще жодного разу не брали (щойно запустилися, а без глядачів беремо лише «Приміські») —
-    // чекаємо першого завантаження, але не довше 8 с
-    if (p && PAGES.some(x => !st.pages[x.key].at)) await Promise.race([p, new Promise(r => setTimeout(r, 8000))]);
+    // Перший запит після тиші: дальні й регіональні давно не брали — у пам'яті можуть бути поїзди, яких на сторінці
+    // УЗ уже немає. Чекаємо свіжих сторінок, але не довше 6 с (сайт чекає відповідь 8 с): поїзд, що зник у УЗ,
+    // не має й на мить з'явитися на сайті
+    if (p) await Promise.race([p, new Promise(r => setTimeout(r, 6000))]);
     res.set('Cache-Control', 'no-store');
     res.json(snapshot());
   });
